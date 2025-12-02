@@ -182,7 +182,7 @@ class VIBEDB
 
     /**
      * Infer a reasonable PHP default value for a NOT NULL column
-     * that has no MySQL default and is missing from the POST.
+     * that has no MySQL default and is missing from the data.
      *
      * @param array $colMeta Row from SHOW FULL COLUMNS (Field, Type, Null, Default, Extra, ...)
      * @return mixed
@@ -193,7 +193,7 @@ class VIBEDB
         $now  = time();
 
         // Numeric types
-        if (preg_match('/\b(int|decimal|numeric|float|double|bit|smallint|mediumint|bigint)\b/', $type)) {
+        if (preg_match('/(int|decimal|numeric|float|double|bit|smallint|mediumint|bigint)/', $type)) {
             return 0;
         }
 
@@ -206,13 +206,13 @@ class VIBEDB
         if (str_contains($type, 'datetime') || str_contains($type, 'timestamp')) {
             return date('Y-m-d H:i:s', $now);
         }
-        if (preg_match('/\bdate\b/', $type)) {
+        if (preg_match('/date/', $type)) {
             return date('Y-m-d', $now);
         }
-        if (preg_match('/\btime\b/', $type)) {
+        if (preg_match('/time/', $type)) {
             return date('H:i:s', $now);
         }
-        if (preg_match('/\byear\b/', $type)) {
+        if (preg_match('/year/', $type)) {
             return date('Y', $now);
         }
 
@@ -522,20 +522,25 @@ class VIBEDB
      *  post() and delete()
      * ------------------------------------------------------------------ */
 
-    public function post(array $POST): array
+    /**
+     * Insert or update a row in the given table.
+     *
+     * $DB->post('users', [
+     *     'id'         => 0 or missing for INSERT, or existing id for UPDATE,
+     *     'first_name' => 'John',
+     *     'last_name'  => 'Doe',
+     *     ...
+     * ]);
+     */
+    public function post(string $table, array $data): array
     {
-        if (!isset($POST['TABLE_NAME']) || trim($POST['TABLE_NAME']) === '') {
-            return ['result' => 'error', 'message' => 'Missing TABLE_NAME'];
-        }
-
-        $table = $POST['TABLE_NAME'];
-        unset($POST['TABLE_NAME']);
-
-        $id = $POST[$this->idColumn] ?? 0;
-        unset($POST[$this->idColumn]);
+        // Extract and normalize id
+        $id = $data[$this->idColumn] ?? 0;
+        unset($data[$this->idColumn]);
 
         $isInsert = empty($id) || $id === "0" || $id === 0;
 
+        // Load table metadata
         $columnsMeta = $this->getTableColumns($table);
         $tableCols   = array_keys($columnsMeta);
 
@@ -545,7 +550,8 @@ class VIBEDB
         $knownFields = [];
         $extraFields = [];
 
-        foreach ($POST as $key => $value) {
+        // Split known vs unknown fields (unknown go to JSON)
+        foreach ($data as $key => $value) {
             if ($key === $this->createTimestampField || $key === $this->jsonField) {
                 continue;
             }
@@ -559,8 +565,8 @@ class VIBEDB
             }
         }
 
+        // For INSERT only: auto-fill missing NOT NULL columns with inferred defaults
         if ($isInsert) {
-            // For INSERT only: fill NOT NULL columns missing from POST
             $this->addNotNullDefaultsForInsert($table, $knownFields, $columnsMeta);
         }
 
@@ -666,19 +672,18 @@ class VIBEDB
         }
     }
 
-    public function delete(array $POST): array
+    /**
+     * Delete a record given table name and id.
+     *
+     * $DB->delete('users', 123);
+     */
+    public function delete(string $table, int|string $id): array
     {
-        if (!isset($POST['TABLE_NAME']) || trim($POST['TABLE_NAME']) === '') {
-            return ['result' => 'error', 'message' => 'Missing TABLE_NAME'];
-        }
-        if (!isset($POST[$this->idColumn]) || trim((string)$POST[$this->idColumn]) === '') {
-            return ['result' => 'error', 'message' => 'Missing id'];
+        if ($table === '') {
+            return ['result' => 'error', 'message' => 'Missing table name'];
         }
 
-        $table = $POST['TABLE_NAME'];
-        $id    = $POST[$this->idColumn];
-
-        if (!ctype_digit((string)$id)) {
+        if ($id === '' || $id === null || !ctype_digit((string)$id)) {
             return ['result' => 'error', 'message' => 'Invalid id'];
         }
 
@@ -694,4 +699,3 @@ class VIBEDB
         ];
     }
 }
-
