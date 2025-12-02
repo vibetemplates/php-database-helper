@@ -21,11 +21,6 @@ class VIBEDB
     /** @var array<string,mixed> */
     protected array $dbOptions   = [];
 
-    /**
-     * Optionally inject an existing PDO.
-     * If no PDO is given, the class will load configuration
-     * from env / vibedb.config.php / fallback.
-     */
     public function __construct(?PDO $pdo = null)
     {
         if ($pdo instanceof PDO) {
@@ -33,12 +28,10 @@ class VIBEDB
         }
     }
 
-    /**
-     * Load connection config from:
-     *   1) Environment variables
-     *   2) vibedb.config.php (next to this file)
-     *   3) leave empty (connect() will use hard-coded fallback)
-     */
+    /* ------------------------------------------------------------------
+     *  Connection config loading
+     * ------------------------------------------------------------------ */
+
     protected function loadConfig(): void
     {
         if ($this->configLoaded) {
@@ -46,7 +39,7 @@ class VIBEDB
         }
         $this->configLoaded = true;
 
-        // ---------- 1) ENVIRONMENT VARIABLES ----------
+        // 1) Environment variables
         $envDsn = getenv('VIBEDB_DSN');
         if ($envDsn !== false && $envDsn !== '') {
             $this->dsn    = $envDsn;
@@ -64,7 +57,7 @@ class VIBEDB
             }
         }
 
-        // ---------- 2) vibedb.config.php ----------
+        // 2) vibedb.config.php
         if ($this->dsn === null) {
             $configFile = __DIR__ . '/vibedb.config.php';
             if (is_file($configFile) && is_readable($configFile)) {
@@ -92,9 +85,6 @@ class VIBEDB
         }
     }
 
-    /**
-     * Lazily connect if not already connected.
-     */
     public function connect(): PDO
     {
         if ($this->dbh instanceof PDO) {
@@ -120,7 +110,7 @@ class VIBEDB
             return $this->dbh;
         }
 
-        // ---------- Hard-coded fallback (used only if no config found) ----------
+        // 3) Hard-coded fallback (dev only)
         $fallbackDsn      = "mysql:host=localhost;dbname=abbsi_ai;charset=utf8mb4";
         $fallbackUser     = "root";
         $fallbackPassword = "root";
@@ -157,11 +147,11 @@ class VIBEDB
         $cols = [];
 
         foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            // keys: Field, Type, Collation, Null, Key, Default, Extra, Privileges, Comment
             $cols[$row['Field']] = $row;
         }
 
         $this->tableColumns[$table] = $cols;
-
         return $cols;
     }
 
@@ -187,12 +177,104 @@ class VIBEDB
     }
 
     /* ------------------------------------------------------------------
-     *  SELECT-list rewriting for JSON-backed "virtual" columns
+     *  NOT NULL default handling for INSERT
      * ------------------------------------------------------------------ */
 
     /**
-     * Split a SELECT list into expressions by commas not inside parentheses.
+     * Infer a reasonable PHP default value for a NOT NULL column
+     * that has no MySQL default and is missing from the POST.
+     *
+     * @param array $colMeta Row from SHOW FULL COLUMNS (Field, Type, Null, Default, Extra, ...)
+     * @return mixed
      */
+    protected function inferNotNullDefault(array $colMeta)
+    {
+        $type = strtolower($colMeta['Type'] ?? '');
+        $now  = time();
+
+        // Numeric types
+        if (preg_match('/\b(int|decimal|numeric|float|double|bit|smallint|mediumint|bigint)\b/', $type)) {
+            return 0;
+        }
+
+        // Boolean-ish tinyint(1)
+        if (preg_match('/tinyint\(1\)/', $type) || str_contains($type, 'bool')) {
+            return 0;
+        }
+
+        // Date/time
+        if (str_contains($type, 'datetime') || str_contains($type, 'timestamp')) {
+            return date('Y-m-d H:i:s', $now);
+        }
+        if (preg_match('/\bdate\b/', $type)) {
+            return date('Y-m-d', $now);
+        }
+        if (preg_match('/\btime\b/', $type)) {
+            return date('H:i:s', $now);
+        }
+        if (preg_match('/\byear\b/', $type)) {
+            return date('Y', $now);
+        }
+
+        // JSON
+        if (str_contains($type, 'json')) {
+            return '{}';
+        }
+
+        // Strings / text / enums / blobs / sets
+        if (preg_match('/(char|text|enum|set|blob)/', $type)) {
+            return '';
+        }
+
+        // Fallback
+        return '';
+    }
+
+    /**
+     * For INSERTs: fill in NOT NULL columns that are missing and have no default
+     * with inferred values based on their SQL data type.
+     *
+     * @param string $table
+     * @param array  $knownFields  (modified in-place)
+     * @param array  $columnsMeta  full metadata from getTableColumns()
+     */
+    protected function addNotNullDefaultsForInsert(string $table, array &$knownFields, array $columnsMeta): void
+    {
+        foreach ($columnsMeta as $fieldName => $meta) {
+            // Skip columns we already have a value for
+            if (array_key_exists($fieldName, $knownFields)) {
+                continue;
+            }
+
+            // Skip id column and any auto_increment column
+            if ($fieldName === $this->idColumn || str_contains(strtolower($meta['Extra'] ?? ''), 'auto_increment')) {
+                continue;
+            }
+
+            // Skip CREATE_TIMESTAMP and JSON; they are handled explicitly
+            if ($fieldName === $this->createTimestampField || $fieldName === $this->jsonField) {
+                continue;
+            }
+
+            // Only apply to NOT NULL columns
+            if (strtoupper($meta['Null'] ?? '') !== 'NO') {
+                continue;
+            }
+
+            // If MySQL has an explicit default, let MySQL handle it by omitting the column
+            if (array_key_exists('Default', $meta) && $meta['Default'] !== null) {
+                continue;
+            }
+
+            // Infer a reasonable default for this type
+            $knownFields[$fieldName] = $this->inferNotNullDefault($meta);
+        }
+    }
+
+    /* ------------------------------------------------------------------
+     *  SELECT-list rewriting for JSON-backed "virtual" columns
+     * ------------------------------------------------------------------ */
+
     protected function splitSelectList(string $selectPart): array
     {
         $exprs   = [];
@@ -229,19 +311,6 @@ class VIBEDB
         return $exprs;
     }
 
-    /**
-     * If the query is a simple SELECT from a single table and it includes
-     * columns that are not real table columns, but the table has a JSON column,
-     * rewrite those columns to be:
-     *
-     *   JSON_UNQUOTE(JSON_EXTRACT(`JSON`, '$.col')) AS `col` (or alias)
-     *
-     * Rules:
-     *  - Only touch the SELECT list, never the WHERE clause.
-     *  - If all selected columns are real columns, return the original SQL.
-     *  - If parsing fails or query is complex (joins, multiple tables), return original SQL.
-     *  - Aliases are supported, e.g. "nickname AS nick" or "u.nick nick".
-     */
     protected function rewriteSelectForJson(string $sql): string
     {
         if (!preg_match('/^\s*SELECT\s+/i', $sql)) {
@@ -258,13 +327,13 @@ class VIBEDB
                 $fromPart   = trim($m[2]);
                 $tail       = $m[3];
 
-                // Don't handle complex FROMs (joins, multiple tables)
+                // Skip complex FROM (joins, multiple tables)
                 $fromLower = strtolower($fromPart);
                 if (strpos($fromLower, ' join ') !== false || strpos($fromPart, ',') !== false) {
                     return $m[0];
                 }
 
-                // Extract base table name (before any alias)
+                // Base table name (before alias)
                 $fromTokens = preg_split('/\s+/', $fromPart);
                 if (!$fromTokens || !isset($fromTokens[0])) {
                     return $m[0];
@@ -285,7 +354,7 @@ class VIBEDB
                     return $m[0];
                 }
 
-                // If they use *, we stay out of the way.
+                // If they use *, don't rewrite
                 if (strpos($selectPart, '*') !== false) {
                     return $m[0];
                 }
@@ -300,24 +369,22 @@ class VIBEDB
                     $base         = $exprTrim;
                     $aliasToken   = null;
 
-                    // Pattern 1: "expr AS alias"
+                    // "expr AS alias"
                     if (preg_match('/^(.+?)\s+AS\s+([A-Za-z0-9_`"]+)$/i', $exprTrim, $am)) {
                         $base       = trim($am[1]);
                         $aliasToken = $am[2];
                     }
-                    // Pattern 2: "expr alias"
+                    // "expr alias"
                     elseif (preg_match('/^([A-Za-z0-9_`.]+)\s+([A-Za-z0-9_`"]+)$/', $exprTrim, $am)) {
                         $base       = trim($am[1]);
                         $aliasToken = $am[2];
                     }
 
-                    // If base contains parentheses (functions, etc.), don't touch it.
                     if (strpos($base, '(') !== false || strpos($base, ')') !== false) {
                         $rewritten[] = $originalExpr;
                         continue;
                     }
 
-                    // Strip table prefix: t.col, `t`.`col`
                     $baseNoTable = preg_replace('/^.+\./', '', $base);
                     $colName     = trim($baseNoTable, '`"');
 
@@ -326,13 +393,12 @@ class VIBEDB
                         continue;
                     }
 
-                    // Real column? Keep as-is.
                     if (in_array($colName, $tableCols, true)) {
                         $rewritten[] = $originalExpr;
                         continue;
                     }
 
-                    // Unknown column + JSON column exists => JSON-backed virtual column
+                    // Unknown column + JSON column => virtual JSON field
                     $needsRewrite = true;
 
                     $aliasName = $aliasToken ? trim($aliasToken, '`"') : $colName;
@@ -346,12 +412,10 @@ class VIBEDB
                 }
 
                 if (!$needsRewrite) {
-                    // All columns are real, no need to touch the SQL.
                     return $m[0];
                 }
 
                 $newSelectPart = implode(', ', $rewritten);
-
                 return 'SELECT ' . $newSelectPart . ' FROM ' . $fromPart . $tail;
             },
             $sql,
@@ -365,10 +429,6 @@ class VIBEDB
      *  Query wrappers
      * ------------------------------------------------------------------ */
 
-    /**
-     * Perform a query and return all rows as an associative array.
-     * Supports JSON-backed virtual columns in SELECT list.
-     */
     public function sql(string $s = "", array $params = []): array
     {
         if ($s === "") {
@@ -384,9 +444,6 @@ class VIBEDB
         return $stmt->fetchAll(PDO::FETCH_ASSOC);
     }
 
-    /**
-     * Backwards-compatible name for bound queries.
-     */
     public function sqlBind(string $s = "", $val = null): array
     {
         $params = [];
@@ -399,10 +456,6 @@ class VIBEDB
         return $this->sql($s, $params);
     }
 
-    /**
-     * Return a single row (or null) from a query.
-     * Supports JSON-backed virtual columns in SELECT list.
-     */
     public function sqlOne(string $s = "", array $params = []): ?array
     {
         if ($s === "") {
@@ -419,11 +472,6 @@ class VIBEDB
         return $row === false ? null : $row;
     }
 
-    /**
-     * Return a count from a query.
-     * If query already selects COUNT(*), we return that, otherwise we count rows.
-     * Also supports JSON-backed virtual columns in SELECT list if applicable.
-     */
     public function sqlCount(string $s = "", array $params = []): int
     {
         if ($s === "") {
@@ -448,10 +496,6 @@ class VIBEDB
         return count($results);
     }
 
-    /**
-     * Execute a statement that does not return results.
-     * (No JSON rewriting needed for non-SELECT queries.)
-     */
     public function execute(string $s, array $params = []): void
     {
         if ($s === "") {
@@ -475,27 +519,9 @@ class VIBEDB
     }
 
     /* ------------------------------------------------------------------
-     *  post() and delete() – main CRUD helpers
+     *  post() and delete()
      * ------------------------------------------------------------------ */
 
-    /**
-     * $DB->post($POST)
-     *
-     * $POST:
-     *  [
-     *      'TABLE_NAME' => 'my_table',
-     *      'id'         => 0 or missing for insert, or existing id for update,
-     *      'col1'       => 'val1',
-     *      'col2'       => 'val2',
-     *      ...
-     *  ]
-     *
-     * Behavior:
-     *  - If id is 0/empty/missing  => INSERT
-     *  - Else                      => UPDATE
-     *  - Unknown columns are serialized into JSON field (if present on table)
-     *  - CREATE_TIMESTAMP is auto-set on INSERT if present on table
-     */
     public function post(array $POST): array
     {
         if (!isset($POST['TABLE_NAME']) || trim($POST['TABLE_NAME']) === '') {
@@ -531,6 +557,11 @@ class VIBEDB
                     $extraFields[$key] = $value;
                 }
             }
+        }
+
+        if ($isInsert) {
+            // For INSERT only: fill NOT NULL columns missing from POST
+            $this->addNotNullDefaultsForInsert($table, $knownFields, $columnsMeta);
         }
 
         if (empty($knownFields) && (empty($extraFields) || !$hasJsonCol)) {
@@ -635,11 +666,6 @@ class VIBEDB
         }
     }
 
-    /**
-     * Delete a record given TABLE_NAME and id in a $POST-style array.
-     *
-     * $DB->delete(['TABLE_NAME' => 'my_table', 'id' => 123]);
-     */
     public function delete(array $POST): array
     {
         if (!isset($POST['TABLE_NAME']) || trim($POST['TABLE_NAME']) === '') {
@@ -668,3 +694,4 @@ class VIBEDB
         ];
     }
 }
+
